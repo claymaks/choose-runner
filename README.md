@@ -1,5 +1,56 @@
 # choose-runner
 
+Reusable GitHub Actions workflow that decides where a job runs: the
+homelab's on-demand runners (via **runner-dispatcher**) or a GitHub-hosted
+fallback.
+
+> **v2 (branch `v2`, not yet tagged)** — no PAT, no per-repo secret. It
+> reads the dispatcher's public `GET /status` (`{"linux":"up","macos":"up"}`)
+> and outputs `["self-hosted","cmaks-linux"]` / `["self-hosted","cmaks-macos"]`
+> when the pool is up, else `ubuntu-latest` / `macos-15` (also when the
+> endpoint is unreachable: 5 s timeout, one retry). The dispatcher starts a
+> fresh ephemeral JIT runner for each queued job, so there is nothing to
+> keep online. The v1 notes are kept at the bottom; `@v1` keeps working.
+
+## Usage (v2)
+
+```yaml
+jobs:
+  choose-runner:
+    uses: claymaks/choose-runner/.github/workflows/choose.yml@v2
+    with:
+      status_url: https://runners.cmks.cc/status
+      kind: linux            # or macos
+      # extra_labels: dind   # docker-in-docker (Linux runners always have it)
+      # fallback: ubuntu-latest
+
+  build:
+    needs: choose-runner
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runner) }}
+    steps:
+      - run: echo hello
+```
+
+| Input | Default | Meaning |
+|-------|---------|---------|
+| `status_url` | (required) | dispatcher `/status` URL |
+| `kind` | `linux` | `linux` or `macos` pool |
+| `extra_labels` | `` | extra runs-on labels (dispatcher allow-list: dind, cmaks-amd64, cmaks-arm64, xcode, linux, macos, x64, arm64) |
+| `fallback` | `ubuntu-latest` / `macos-15` | runs-on when down or unreachable |
+| `timeout_seconds` | `5` | status request timeout |
+
+Outputs: `runner` (JSON for `fromJSON()`), `self_hosted` (`"true"`/`"false"`).
+
+Notes:
+- The chooser job itself runs on `ubuntu-latest` (about 1 billable minute
+  per workflow run). Call it once per workflow, not once per job.
+- `cmaks-amd64` pins a Linux job to persephone (x86_64); if persephone is
+  down it stays queued — don't combine it with a hosted fallback you need.
+- Public repos can call this; private repos under other owners need the
+  caller's owner to allow the reusable workflow.
+
+## v1 notes (kept for reference)
+
 Reusable GitHub Actions workflow that picks where a job runs: the first
 self-hosted runner label in a priority list that has an **online** runner,
 else a GitHub-hosted fallback.
@@ -67,5 +118,6 @@ reusable workflow is only callable within its own owner.
 
 ## Versioning
 
-Callers pin `@v1`. Compatible fixes move the `v1` tag; breaking changes get
-`v2`.
+Callers pin a major tag. `@v1` (PAT + runner-list check) is unchanged; v2 is
+a breaking change (new inputs, no secret) and gets its own `v2` tag when Clay
+approves it.
