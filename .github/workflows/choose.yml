@@ -1,38 +1,49 @@
-name: Choose runner
+name: Choose runner (v2)
+
+# v2: no PAT. Asks the runner-dispatcher's public /status endpoint whether
+# the homelab can run the job, and answers with the dispatcher's labels
+# (the dispatcher starts an ephemeral runner on demand) or a GitHub-hosted
+# fallback when it is down or unreachable.
 
 on:
   workflow_call:
     inputs:
-      order:
+      status_url:
         description: >-
-          Comma-separated runner labels, most preferred first. The first
-          label with an online runner wins.
+          Dispatcher status URL, e.g. https://runners.cmks.cc/status. It
+          returns {"linux":"up|down","macos":"up|down"}.
         type: string
-        default: persephone,hestia
-      fallback:
-        description: >-
-          runs-on value when no listed label is online (a label, or a JSON
-          array of labels).
+        required: true
+      kind:
+        description: "Which pool: linux or macos."
         type: string
-        default: ubuntu-latest
+        default: linux
       extra_labels:
         description: >-
-          Comma-separated labels the self-hosted runner must also carry;
-          they are added to the chosen runs-on.
+          Comma-separated extra labels to add to the self-hosted runs-on
+          (the dispatcher only honours: dind, cmaks-amd64, cmaks-arm64,
+          xcode, linux, macos, x64, arm64).
         type: string
-        default: dind
-    secrets:
-      RUNNER_STATUS_PAT:
+        default: ""
+      fallback:
         description: >-
-          PAT with Administration:read on the calling repo (GITHUB_TOKEN
-          cannot list self-hosted runners).
-        required: false
+          runs-on when the pool is down/unreachable (a label, or a JSON
+          array). Default: ubuntu-latest for linux, macos-15 for macos.
+        type: string
+        default: ""
+      timeout_seconds:
+        description: Max seconds to wait for the status endpoint.
+        type: number
+        default: 5
     outputs:
       runner:
         description: >-
-          JSON for runs-on, e.g. ["self-hosted","persephone","dind"] or
+          JSON for runs-on, e.g. ["self-hosted","cmaks-linux"] or
           "ubuntu-latest". Use with fromJSON().
         value: ${{ jobs.choose.outputs.runner }}
+      self_hosted:
+        description: '"true" when the self-hosted pool was chosen.'
+        value: ${{ jobs.choose.outputs.self_hosted }}
 
 permissions: {}
 
@@ -40,63 +51,52 @@ jobs:
   choose:
     name: Choose
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
+      self_hosted: ${{ steps.pick.outputs.self_hosted }}
     steps:
       - name: Pick runner
         id: pick
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RUNNER_STATUS_PAT }}
-          REPO: ${{ github.repository }}
-          ORDER: ${{ inputs.order }}
-          FALLBACK: ${{ inputs.fallback }}
+          STATUS_URL: ${{ inputs.status_url }}
+          KIND: ${{ inputs.kind }}
           EXTRA: ${{ inputs.extra_labels }}
+          FALLBACK: ${{ inputs.fallback }}
+          TMO: ${{ inputs.timeout_seconds }}
         run: |
-          # Match by LABEL, not name: ephemeral runners get a new random
-          # name every job.
-          split() { jq -cn --arg s "$1" \
-            '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")
-              | select(length > 0))'; }
-          extra=$(split "$EXTRA")
+          case "$KIND" in
+            linux) default_fb=ubuntu-latest ;;
+            macos) default_fb=macos-15 ;;
+            *) echo "::error::kind must be linux or macos"; exit 1 ;;
+          esac
+          fb="${FALLBACK:-$default_fb}"
 
-          runners='[]'
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::RUNNER_STATUS_PAT not set; using fallback"
-          elif ! runners=$(gh api --paginate \
-              "repos/$REPO/actions/runners?per_page=100" \
-              --jq '.runners[]' | jq -cs .); then
-            echo "::warning::could not list runners; using fallback"
-            runners='[]'
+          state=down
+          if body=$(curl -fsS --max-time "$TMO" --retry 1 \
+                      --retry-delay 1 "$STATUS_URL" 2>/dev/null); then
+            state=$(jq -r --arg k "$KIND" '.[$k] // "down"' \
+                      <<<"$body" 2>/dev/null || echo down)
+          else
+            echo "::warning::status endpoint unreachable; using fallback"
           fi
+          echo "Dispatcher says $KIND: $state"
 
-          runner=''
-          for label in $(split "$ORDER" | jq -r '.[]'); do
-            want=$(jq -cn --arg l "$label" --argjson x "$extra" \
-              '[$l] + $x | unique')
-            online=$(jq --argjson want "$want" \
-              '[.[] | select(.status == "online")
-                    | select([.labels[].name] as $have
-                             | $want - $have | length == 0)]
-               | length' <<<"$runners")
-            echo "Online '$label' runners (with $want): $online"
-            if [ "$online" -ge 1 ]; then
-              runner=$(jq -cn --arg l "$label" --argjson x "$extra" \
-                '["self-hosted", $l] + $x')
-              break
-            fi
-          done
-
-          if [ -z "$runner" ]; then
-            if jq -e . >/dev/null 2>&1 <<<"$FALLBACK" \
-                && [ "${FALLBACK:0:1}" = "[" ]; then
-              runner=$(jq -c . <<<"$FALLBACK")
-            else
-              runner=$(jq -cn --arg f "$FALLBACK" '$f')
-            fi
+          if [ "$state" = "up" ]; then
+            runner=$(jq -cn --arg k "cmaks-$KIND" --arg x "$EXTRA" \
+              '["self-hosted", $k]
+               + ($x | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+                      | map(select(length > 0)))')
+            sh=true
+          else
+            if [ "${fb:0:1}" = "[" ] && jq -e . >/dev/null 2>&1 <<<"$fb"
+            then runner=$(jq -c . <<<"$fb")
+            else runner=$(jq -cn --arg f "$fb" '$f'); fi
+            sh=false
           fi
-
           echo "Chosen runner: $runner"
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
-          echo "Runner: \`$runner\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "self_hosted=$sh" >> "$GITHUB_OUTPUT"
+          echo "Runner: \`$runner\` (dispatcher: $state)" \
+            >> "$GITHUB_STEP_SUMMARY"
