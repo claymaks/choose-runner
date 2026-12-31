@@ -4,7 +4,7 @@ Reusable GitHub Actions workflow that decides where a job runs: the
 homelab's on-demand runners (via **runner-dispatcher**) or a GitHub-hosted
 fallback.
 
-> **v2 (branch `v2`, not yet tagged)** — no PAT, no per-repo secret. It
+> **v2** — no PAT, no per-repo secret. It
 > reads the dispatcher's public `GET /status` (`{"linux":"up","macos":"up"}`)
 > and outputs `["self-hosted","cmaks-linux"]` / `["self-hosted","cmaks-macos"]`
 > when the pool is up, else `ubuntu-latest` / `macos-15` (also when the
@@ -119,5 +119,4 @@ reusable workflow is only callable within its own owner.
 ## Versioning
 
 Callers pin a major tag. `@v1` (PAT + runner-list check) is unchanged; v2 is
-a breaking change (new inputs, no secret) and gets its own `v2` tag when Clay
-approves it.
+a breaking change (new inputs, no secret) with its own `v2` tag.
